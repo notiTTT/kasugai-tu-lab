@@ -7,13 +7,14 @@
   lab.py judge 名前 フォルダ    選ぶ段階の結果から、確かめに進むか決める
   lab.py report 名前 フォルダ   results/ と RESULTS.md を書く
 """
-import datetime, json, math, os, re, subprocess, sys, tomllib
+import datetime, json, math, os, re, subprocess, sys, time, tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = json.loads((ROOT / 'lab.json').read_text(encoding='utf-8'))
 NAME = re.compile(r'^(\d{3})-[a-z0-9]+(-[a-z0-9]+)*$')
 PROCESSES = 4  # 1台で並べる対局の数。変えると同じ種でも結果が変わる
+PROGRESS_SECONDS = 60
 
 
 def base_weights():
@@ -139,9 +140,26 @@ def play(name, stage, shard, shards, out):
              '--width', '128', '--a-opening', 'ban_c4w', '--b-opening', 'ban_c4w', '--a-no-opponent', '--b-no-opponent',
              '--a-no-incoming', '--b-no-incoming', '--timed', '--max-pieces', '300', '--adjudicate',
              '--seed', str(first + start), '--record', str(record)], cwd=work, stdout=log, stderr=subprocess.STDOUT, env=env)))
+    # 途中経過を1分ごとにログに出す（GitHubの画面で見られる）
+    total, shown = games * (shard + 1) * PROCESSES // lanes - games * shard * PROCESSES // lanes, 0
+    while any(p.poll() is None for _, _, p in running):
+        time.sleep(1)
+        shown += 1
+        if shown % PROGRESS_SECONDS == 0: progress(work, stage, total)
+    progress(work, stage, total)
     failed = [lane for lane, log, p in running if p.wait() != 0]
     if failed: sys.exit(f'対局が途中で止まりました: {failed}')
     print(f'{stage}: {shard + 1}台目の対局が終わりました')
+
+
+def progress(work, stage, total):
+    wins = losses = draws = 0
+    for record in work.glob(f'{stage}-*.jsonl'):
+        # 書いている途中の行（改行がまだ無い行）は数えない
+        for line in record.read_text(encoding='utf-8').split('\n')[:-1]:
+            winner = json.loads(line)['winner']
+            wins += winner == 'A'; losses += winner == 'B'; draws += winner is None
+    print(f'この台 {wins + losses + draws}/{total}局：候補の{wins}勝{losses}敗{draws}分', flush=True)
 
 
 def collect(folder, stage):
