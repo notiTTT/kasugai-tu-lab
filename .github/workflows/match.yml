@@ -1,0 +1,129 @@
+name: 対局
+on:
+  push:
+    branches: [main]
+    paths: ['candidates/**']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 18 * * *' # 日本時間の3時23分。1日の上限で残った候補を回す
+permissions:
+  contents: read
+concurrency:
+  group: match
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      name: ${{ steps.plan.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main }
+      - id: plan
+        run: python3 tools/lab.py plan
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.name != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main }
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: arena
+          key: arena-${{ hashFiles('engine/lab.patch', 'lab.json', 'tools/build.sh') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bash tools/build.sh
+      - uses: actions/upload-artifact@v7
+        with: { name: arena, path: arena, retention-days: 1 }
+
+  select:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      matrix: { shard: [0, 1] }
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main }
+      - uses: actions/download-artifact@v8
+        with: { name: arena, path: arena }
+      - env:
+          NAME: ${{ needs.plan.outputs.name }}
+          STAGE: ${{ github.job }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          chmod +x arena/tetrisai-arena
+          ARENA="$PWD/arena/tetrisai-arena" python3 tools/lab.py play "$NAME" "$STAGE" "$SHARD" 2 out
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ github.job }}-${{ matrix.shard }}", path: out, retention-days: 30 }
+
+  judge:
+    needs: [plan, select]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      confirm: ${{ steps.judge.outputs.confirm }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main }
+      - uses: actions/download-artifact@v8
+        with: { pattern: 'select-*', path: records }
+      - id: judge
+        env:
+          NAME: ${{ needs.plan.outputs.name }}
+        run: python3 tools/lab.py judge "$NAME" records
+
+  confirm:
+    needs: [plan, build, judge]
+    if: needs.judge.outputs.confirm == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      matrix: { shard: [0, 1] }
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main }
+      - uses: actions/download-artifact@v8
+        with: { name: arena, path: arena }
+      - env:
+          NAME: ${{ needs.plan.outputs.name }}
+          STAGE: ${{ github.job }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          chmod +x arena/tetrisai-arena
+          ARENA="$PWD/arena/tetrisai-arena" python3 tools/lab.py play "$NAME" "$STAGE" "$SHARD" 2 out
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ github.job }}-${{ matrix.shard }}", path: out, retention-days: 30 }
+
+  report:
+    needs: [plan, select, judge, confirm]
+    # 候補が無い時も、書き方の誤りを残すために動く。対局が失敗した時は何も書かない（次にまた回せる）
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.name == '' || (needs.judge.result == 'success' && needs.confirm.result != 'failure'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: main }
+      - if: needs.plan.outputs.name != ''
+        uses: actions/download-artifact@v8
+        with: { path: records }
+      - env:
+          NAME: ${{ needs.plan.outputs.name }}
+        run: |
+          python3 tools/lab.py report "$NAME" records
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add results RESULTS.md
+          git diff --cached --quiet && exit 0
+          git commit -m "結果: ${NAME:-書き方の誤り}"
+          for i in 1 2 3; do git pull --rebase origin main && git push origin HEAD:main && exit 0; sleep 5; done
+          exit 1
