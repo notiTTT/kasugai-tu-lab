@@ -1,0 +1,1570 @@
+diff --git a/crates/arena/src/battle.rs b/crates/arena/src/battle.rs
+index 8fb209e..9cf40d8 100644
+--- a/crates/arena/src/battle.rs
++++ b/crates/arena/src/battle.rs
+@@ -119,6 +119,24 @@ pub struct Stats {
+     pub template_alive: Vec<bool>,
+ }
+ 
++/// `ARENA_HEIGHT_TIME` の、この高さでの倍率(無ければ None)。【Tet AI Lab・D-153、D-294】パソコンの対戦シミュレーターと同じ
++fn height_time_factor(height: u32) -> Option<f32> {
++    static TABLE: std::sync::OnceLock<Vec<(u32, f32)>> = std::sync::OnceLock::new();
++    let table = TABLE.get_or_init(|| {
++        let Ok(v) = std::env::var("ARENA_HEIGHT_TIME") else { return Vec::new() };
++        let mut t: Vec<(u32, f32)> = v
++            .split(',')
++            .filter_map(|e| {
++                let (h, f) = e.split_once(':')?;
++                Some((h.trim().parse().ok()?, f.trim().parse().ok()?))
++            })
++            .collect();
++        t.sort_by_key(|e| std::cmp::Reverse(e.0));
++        t
++    });
++    table.iter().find(|&&(h, _)| height >= h).map(|&(_, f)| f)
++}
++
+ /// 1手置いた結果。
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct Outcome {
+@@ -337,6 +355,15 @@ impl Player {
+             + 33 * (mv.inputs as u32 + 1)
+             + if result.lines > 0 { 600 } else { 0 }
+             + if mv.soft_drop_sections > 0 { 100 + 33 * drop_rows } else { 0 };
++        // 【Tet AI Lab・D-153】ARENA_HEIGHT_TIME="10:1.2,15:2.5" で、置く前の盤面の高さが各段以上の手の時間
++        // (消える演出の 600ms を除く部分)を何倍にするか
++        let move_ms = match height_time_factor(height_before as u32) {
++            Some(f) => {
++                let anim = if result.lines > 0 { 600 } else { 0 };
++                ((move_ms - anim) as f32 * f).round() as u32 + anim
++            }
++            None => move_ms,
++        };
+         let mut outcome = Outcome { used_hold, revealed, blocked, move_ms, ..Default::default() };
+         if result.lines > 0 {
+             let mut attack = result.attack;
+diff --git a/crates/arena/src/bin/tune.rs b/crates/arena/src/bin/tune.rs
+index 7bda3cf..b68c6cb 100644
+--- a/crates/arena/src/bin/tune.rs
++++ b/crates/arena/src/bin/tune.rs
+@@ -46,7 +46,7 @@ use tetrisai_core::Rules;
+ use tetrisai_engine::{OpeningMode, OpeningTracker, Weights};
+ 
+ /// 調整する重みの名前(Weights のフィールド。配列は [添字])。
+-const NAMES: [&str; 59] = [
++const NAMES: [&str; 60] = [
+     "cell_coveredness",
+     "holes",
+     "row_transitions",
+@@ -109,6 +109,8 @@ const NAMES: [&str; 59] = [
+     "ren_cut",
+     "tsd_stock",
+     "tsd_low_fire",
++    // 【Tet AI Lab・D-328】見えているミノの先の REN の点
++    "ren_ahead",
+ ];
+ 
+ fn get_params(w: &Weights) -> Vec<f64> {
+@@ -172,6 +174,7 @@ fn get_params(w: &Weights) -> Vec<f64> {
+         w.ren_cut,
+         w.tsd_stock,
+         w.tsd_low_fire,
++        w.ren_ahead,
+     ];
+     v.iter().map(|&x| x as f64).collect()
+ }
+@@ -228,6 +231,7 @@ fn set_params(w: &mut Weights, v: &[f64]) {
+     w.ren_cut = f(56);
+     w.tsd_stock = f(57);
+     w.tsd_low_fire = f(58);
++    w.ren_ahead = f(59);
+ }
+ 
+ /// 調整した値 `theta` から重みを作る。`rush_profile` なら、早撃ちの間だけ使う重み一式(`Weights::rush`)に入れる(2026-11-09)。
+@@ -283,6 +287,8 @@ fn main() {
+     let threads = num("--threads", cores as f64) as usize;
+     let rules = Rules::ppt2();
+     let use_opponent = !args.iter().any(|a| a == "--no-opponent");
++    // 【2026-12-19・D-292】--no-incoming: 予告を使わない(パソコンの対局の --ignore-battle に合わせる)。--vs の相手にも同じ設定を使う
++    let use_incoming = !args.iter().any(|a| a == "--no-incoming");
+     // 【2026-11-07・ユーザー「相手の C4W になすすべなく負ける」】--vs <重み> で、+側と−側を同じ相手・同じミノ列で戦わせて比べる。
+     // 相手は3組のうち2組が開幕 C4W(seed3)、1組が既定の開幕。こちらの開幕は --own-opening(既定 no_c4w)
+     let vs: Option<Weights> =
+@@ -361,6 +367,7 @@ fn main() {
+     let deadline = Duration::from_secs_f64(hours * 3600.0);
+     let mut rng = StdRng::seed_from_u64(0x5EED ^ k as u64 ^ seed_offset.wrapping_mul(0x9E37_79B9));
+     let mut recent = Vec::new();
++    let mut vs_recent: Vec<(usize, usize)> = Vec::new();
+ 
+     while started.elapsed() < deadline && k < max_iterations {
+         let c = perturbation(c0, k);
+@@ -419,7 +426,20 @@ fn main() {
+                                 .with_attacked_well(w.td_attacked_well, w.td_attacked_clears)
+                                 .with_after_pc_vs_c4w(w.after_pc_vs_c4w_plain)
+                                 .with_pc_check(w.td_pc_check));
+-                        rival.opening = Some(OpeningTracker::with_mode(seed ^ 0x55, mode));
++                        // 【D-292】相手の情報・予告の使い方を両者に揃える。--vs-opening を指定したら、相手の開幕は対局シミュレーターと同じ作り方
++                        own.use_opponent = use_opponent;
++                        own.use_incoming = use_incoming;
++                        rival.use_opponent = use_opponent;
++                        rival.use_incoming = use_incoming;
++                        rival.opening = Some(if vs_openings.is_empty() {
++                            OpeningTracker::with_mode(seed ^ 0x55, mode)
++                        } else {
++                            OpeningTracker::with_mode(seed, mode)
++                                .with_after_pc(vs.after_pc_seed, vs.after_pc_no_rival)
++                                .with_attacked_well(vs.td_attacked_well, vs.td_attacked_clears)
++                                .with_after_pc_vs_c4w(vs.after_pc_vs_c4w_plain)
++                                .with_pc_check(vs.td_pc_check)
++                        });
+                         let result = play_game([&mut own, &mut rival], seed, &config).expect("同じプロセス内の対局は失敗しない");
+                         let mut t = tally.lock().unwrap();
+                         match (result.winner, plus_first) {
+@@ -466,13 +486,21 @@ fn main() {
+         let mut log = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+         log.write_all(line.as_bytes()).unwrap();
+         recent.push(score.abs());
++        vs_recent.push((pw + mw, games));
+ 
+         if k % 10 == 0 {
+             let mean = recent.iter().sum::<f64>() / recent.len() as f64;
+             recent.clear();
+             println!(
+-                "反復 {k}: 経過 {:.0} 分、直近10回の |勝ち越し| 平均 {mean:.3}、1局あたり {avg_pieces:.0} 手、ずらし幅 {c:.3}",
+-                started.elapsed().as_secs_f64() / 60.0
++                "反復 {k}: 経過 {:.0} 分、直近10回の |勝ち越し| 平均 {mean:.3}、1局あたり {avg_pieces:.0} 手、ずらし幅 {c:.3}{}",
++                started.elapsed().as_secs_f64() / 60.0,
++                if vs.is_some() || vs_cc2.is_some() {
++                    let (w, n) = vs_recent.iter().fold((0usize, 0usize), |a, &(w, n)| (a.0 + w, a.1 + n));
++                    vs_recent.clear();
++                    format!("、相手への勝率(直近10回、引き分け込み) {:.1}%", 100.0 * w as f64 / n.max(1) as f64)
++                } else {
++                    String::new()
++                }
+             );
+         }
+         if k % 25 == 0 {
+diff --git a/crates/bot/src/main.rs b/crates/bot/src/main.rs
+index c80172d..888620d 100644
+--- a/crates/bot/src/main.rs
++++ b/crates/bot/src/main.rs
+@@ -107,6 +107,9 @@ fn main() {
+     });
+     let max_width: usize = arg_value(&args, "--max-width").and_then(|s| s.parse().ok()).unwrap_or(1024);
+     let speculate = args.iter().any(|a| a == "--speculate");
++    // 【Tet AI Lab・D-161】予告と相手の情報(`incoming`・`battle`・`start` の incoming)を使わない。対戦シミュレーターで、
++    // 重みだけのモデル(予告・相手を見ない)と条件をそろえる
++    let ignore_battle = args.iter().any(|a| a == "--ignore-battle");
+     let rules = Rules::ppt2();
+     // 【2026-11-01・ユーザー】序盤は TD系テンプレか素の状態をランダムで選ぶ(空の盤面を受け取るたびに選び直す)
+     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+@@ -196,6 +199,26 @@ fn main() {
+             "rules" => send(json!({"type": "ready"})),
+             "start" => match parse_start(&msg) {
+                 Some(mut root) => {
++                    // 【D-261】色の無い盤面では、前の局面からせり上がった行数でおじゃまの行を数え続ける
++                    if colored_garbage_rows(&msg["board"]).is_none() {
++                        let s = bot.shared.lock().unwrap();
++                        root.garbage_rows = s
++                            .root
++                            .as_ref()
++                            .and_then(|prev| {
++                                let r = infer_garbage_rows(prev, &root.state.board);
++                                // 確かめる用: 環境変数のファイルに推定の結果と盤面を書き足す
++                                if let Some(path) = std::env::var_os("KASUGAI_GRAY_DEBUG") {
++                                    use std::io::Write as _;
++                                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                                        let _ = writeln!(f, "prev {} -> {:?}\n{}", prev.garbage_rows, r, root.state.board.to_rows().join("\n"));
++                                    }
++                                }
++                                r
++                            })
++                            .unwrap_or(0)
++                            .min(root.state.board.max_height());
++                    }
+                     // TBA は袋の残り(randomizer.bag_state)を送らないので、見えたミノの数から数える(2026-11-09)
+                     if msg["randomizer"]["bag_state"].is_null() {
+                         root.bag = bag_counter.on_start(&root);
+@@ -247,6 +270,7 @@ fn main() {
+                 }
+                 Err(e) => eprintln!("play を読めない: {e}: {line}"),
+             },
++            "incoming" | "battle" if ignore_battle => {}
+             "incoming" => {
+                 let mut s = bot.shared.lock().unwrap();
+                 if let Some(root) = s.root.as_mut() {
+@@ -471,7 +495,66 @@ fn parse_start(msg: &Value) -> Option<Root> {
+         .as_array()
+         .map(|a| a.iter().filter_map(|p| p.as_str().and_then(parse_piece)).collect())
+         .unwrap_or_default();
+-    Some(Root { state, hold, queue, incoming: parse_incoming(&msg["incoming"]), bag, ..Default::default() })
++    let garbage_rows = colored_garbage_rows(&msg["board"]).unwrap_or(0);
++    Some(Root { state, hold, queue, incoming: parse_incoming(&msg["incoming"]), bag, garbage_rows, ..Default::default() })
++}
++
++/// 【Tet AI Lab・D-261】盤面の色から、下から何行がおじゃまの行かを数える。"G" 以外の色のマスが1つも無い盤面
++/// (すべて "G" で送る送り手)では分からないので None。下から順に、埋まったマスがすべて "G" の行を数える。
++fn colored_garbage_rows(v: &Value) -> Option<u32> {
++    let rows = v.as_array()?;
++    let colored = rows.iter().flat_map(|r| r.as_array().into_iter().flatten()).any(|c| c.as_str().is_some_and(|s| s != "G"));
++    if !colored {
++        return None;
++    }
++    let mut n = 0;
++    for row in rows.iter().take(tetrisai_core::board::HEIGHT) {
++        let cells = row.as_array()?;
++        let filled: Vec<&str> = cells.iter().filter_map(|c| c.as_str()).collect();
++        if filled.is_empty() || filled.iter().any(|&s| s != "G") {
++            break;
++        }
++        n += 1;
++    }
++    Some(n)
++}
++
++/// 【Tet AI Lab・D-261】色の無い盤面で、前の局面からおじゃまが何行せり上がったかを求め、今のおじゃまの行数を返す。
++/// 対戦シミュレーターは、おじゃまがせり上がった手では `play` を送らずに `start` を送り直すので、前の局面に1手置いた
++/// (置けるミノ: 操作ミノ・HOLD・NEXT の1つ目)盤面も試す。新しい盤面が、それを n 行上にずらして下の n 行をおじゃま
++/// (1列だけ空き)にしたものなら、前のおじゃまの行数(置いて消えた分を引く)+ n。見つからなければ None。
++fn infer_garbage_rows(prev: &Root, now: &Board) -> Option<u32> {
++    let width = tetrisai_core::board::WIDTH;
++    let risen = |b: &Board| {
++        (0..=24u32).find(|&n| {
++            (0..width).all(|x| now.cols[x] >> n == b.cols[x])
++                && (0..n).all(|y| (0..width).filter(|&x| now.cols[x] >> y & 1 != 0).count() == width - 1)
++        })
++    };
++    if let Some(n) = risen(&prev.state.board) {
++        return Some(prev.garbage_rows + n);
++    }
++    let mut pieces: Vec<Piece> = prev.queue.iter().take(2).copied().collect();
++    pieces.extend(prev.hold);
++    for &piece in &pieces {
++        for rotation in tetrisai_core::Rotation::ALL {
++            for x in 0..width as i8 {
++                for y in 0..tetrisai_core::board::HEIGHT as i8 {
++                    let loc = tetrisai_core::PieceLocation { piece, rotation, x, y };
++                    if !prev.state.board.fits(&loc) || prev.state.board.drop_distance(&loc) != 0 {
++                        continue;
++                    }
++                    let mut b = prev.state.board;
++                    b.place(&loc);
++                    b.clear_full_lines();
++                    if let Some(n) = risen(&b) {
++                        return Some(tetrisai_engine::eval::garbage_rows_after(&prev.state.board, &loc, prev.garbage_rows) + n);
++                    }
++                }
++            }
++        }
++    }
++    None
+ }
+ 
+ /// 予告の配列(`[{"lines": 4, "delay": 1}, ...]`)を読む。無い・読めない要素は無視する。
+@@ -536,6 +619,31 @@ fn load_weights(path: Option<&str>) -> Result<Weights, String> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn 色つきの盤面からおじゃまの行を数える() {
++        // 下2行がおじゃま、その上に自分のブロック
++        let rows = json!([["G","G",null,"G","G","G","G","G","G","G"], ["G","G","G","G","G",null,"G","G","G","G"], ["T","T","T",null,null,null,null,null,null,null]]);
++        assert_eq!(colored_garbage_rows(&rows), Some(2));
++        // すべて "G" の送り手では分からない
++        let gray = json!([["G","G",null,"G","G","G","G","G","G","G"], ["G","G","G",null,null,null,null,null,null,null]]);
++        assert_eq!(colored_garbage_rows(&gray), None);
++    }
++
++    #[test]
++    fn せり上がった行数を前の盤面から求める() {
++        let prev = Root { state: PlayerState { board: Board::from_rows(&["##........", "####..####"]), ..Default::default() }, queue: vec![Piece::O, Piece::T], garbage_rows: 1, ..Default::default() };
++        // 置かずにせり上がった
++        let mut now = prev.state.board;
++        now.add_garbage(2, 3);
++        assert_eq!(infer_garbage_rows(&prev, &now), Some(3));
++        assert_eq!(infer_garbage_rows(&prev, &prev.state.board), Some(1));
++        // O で下の行を消して(おじゃまの行が消えた)から2行せり上がった
++        let mut placed = Board::from_rows(&["##..##...."]);
++        placed.add_garbage(2, 5);
++        assert_eq!(infer_garbage_rows(&prev, &placed), Some(2));
++        assert_eq!(infer_garbage_rows(&prev, &Board::from_rows(&["#.#.#.#.#."])), None);
++    }
++
+     #[test]
+     fn 最初の消去は0REN() {
+         assert_eq!(ren_count(0), 0, "消せない");
+diff --git a/crates/engine/src/aim.rs b/crates/engine/src/aim.rs
+index 516b869..a7e7f31 100644
+--- a/crates/engine/src/aim.rs
++++ b/crates/engine/src/aim.rs
+@@ -20,6 +20,83 @@ const DOWNSTACK_NODES: usize = 3_000;
+ /// Downstack(掘り)で続けられる REN の見込み。見えているミノ(操作ミノ・NEXT・HOLD)で毎手ラインを消し続けた時の、
+ /// 一番長い連続の消去回数(今続いている分を含む)を返す。2つ目は、見えているミノをすべて使って消し切れた(この先も続くかもしれない)か。
+ /// 【2026-11-07・ユーザー「掘り REN の最大の見込みを情報パネルに載せたい。Downstack で表記」】
++/// 【Tet AI Lab・D-280】`downstack_ren` に加えて、見えているミノを使い切っても消し続けられた時、その盤面で「1列だけ空いていて、
++/// その空きの真上が開いている行」(上から入れれば1段ずつ消せる、おじゃまなどの行)の数を返す。消し続けられなかった時は 0。
++/// 【ユーザー「下にお邪魔などの地形があって、それまでのレンでその穴にアクセスできるのであれば、それ以上繋がって強くなる確率があがる」】
++pub fn downstack_ren_ext(root: &Root, rules: &Rules) -> (u32, bool, u32) {
++    let mut seen = HashSet::new();
++    let (mut best, mut open) = (0, false);
++    let mut extra = 0;
++    walk_ext(&root.state.board, &root.queue, root.hold, 0, rules, &mut seen, &mut best, &mut open, &mut extra);
++    (root.state.consecutive_clears + best, open, extra)
++}
++
++/// 1列だけ空いていて、その空きの真上に埋まったマスが無い行の数
++pub fn open_single_gap_rows(board: &Board) -> u32 {
++    let h = board.max_height() as i8;
++    let mut n = 0;
++    for y in 0..h {
++        let empty: Vec<i8> = (0..10i8).filter(|&x| !board.occupied((x, y))).collect();
++        if empty.len() == 1 {
++            let x = empty[0];
++            if (y + 1..h).all(|yy| !board.occupied((x, yy))) {
++                n += 1;
++            }
++        }
++    }
++    n
++}
++
++#[allow(clippy::too_many_arguments)]
++fn walk_ext(
++    board: &Board,
++    queue: &[Piece],
++    hold: Option<Piece>,
++    depth: u32,
++    rules: &Rules,
++    seen: &mut HashSet<(Board, usize, Option<Piece>)>,
++    best: &mut u32,
++    open: &mut bool,
++    extra: &mut u32,
++) {
++    if depth > *best {
++        *best = depth;
++    }
++    let Some((&current, rest)) = queue.split_first() else {
++        *open = true;
++        let e = open_single_gap_rows(board);
++        if depth >= *best && e > *extra {
++            *extra = e;
++        }
++        return;
++    };
++    if seen.len() >= DOWNSTACK_NODES || !seen.insert((*board, queue.len(), hold)) {
++        return;
++    }
++    let mut step = |piece: Piece, rest: &[Piece], hold: Option<Piece>| {
++        for m in generate(board, piece, rules.spawn()).iter() {
++            let mut b = *board;
++            b.place(&m.placement.location);
++            let full = b.full_lines();
++            if full == 0 {
++                continue;
++            }
++            b.remove_lines(full);
++            walk_ext(&b, rest, hold, depth + 1, rules, seen, best, open, extra);
++        }
++    };
++    step(current, rest, hold);
++    match hold {
++        Some(h) if h != current => step(h, rest, Some(current)),
++        Some(_) => {}
++        None => {
++            if let Some((&next, rest2)) = rest.split_first() {
++                step(next, rest2, Some(current));
++            }
++        }
++    }
++}
++
+ pub fn downstack_ren(root: &Root, rules: &Rules) -> (u32, bool) {
+     let mut seen = HashSet::new();
+     let (mut best, mut open) = (0, false);
+diff --git a/crates/engine/src/eval.rs b/crates/engine/src/eval.rs
+index fd02fc4..dbe2727 100644
+--- a/crates/engine/src/eval.rs
++++ b/crates/engine/src/eval.rs
+@@ -26,6 +26,90 @@ pub struct Weights {
+     pub cell_coveredness: f32,
+     pub max_cell_covered_height: u32,
+     pub holes: f32,
++    /// 【Tet AI Lab・KasugAI tu】T溝以外の穴(人が取りにくい被せ)を増やした手の報酬(増えた穴1つあたり)。
++    /// T溝 = 横向きの TSS・TSD の溝と TST の溝で、T を入れると埋まるマスは穴に数えない。葉の盤面ではなく手ごとに
++    /// 付けるので、後の手で消える被せにも効く。既定値0で効かない(元の KasugAI と同じ手になる)
++    #[serde(default)]
++    pub nonslot_made: f32,
++    /// 【Tet AI Lab・KasugAI tu】閉じた穴(上の空きと空きマスでつながらない空きマス)を増やした手の報酬(増えた数1つあたり)。
++    /// 横から入れる被せ(Z・Sを平らに置いた下など)は数えない。既定値0で効かない
++    #[serde(default)]
++    pub closed_made: f32,
++    /// 【Tet AI Lab・KasugAI tu】閉じた穴の猶予(手数、D-161)。0 なら `closed_made` を増やした手にすぐ付ける(今まで)。
++    /// 1 以上なら、閉じた穴を増やした手から数えてこの手数のうちに(読み筋の中で)閉じた穴の数が増やす前に戻れば付けない。
++    /// 読みの最後まで確かめられなかった分は付ける(読みの途中の局面では仮に付けて比べる)。人は2手ほどで消える被せは見える
++    #[serde(default)]
++    pub closed_grace: u32,
++    /// 猶予のうちに戻った閉じた穴にも残す減点の割合(0〜1。0 なら付けない)
++    #[serde(default)]
++    pub closed_grace_keep: f32,
++    /// 【Tet AI Lab・KasugAI tu】高い時(盤面の高さ+予告が `waste_lowering_height` 以上)に、今の盤面でラインを消せるミノ
++    /// (「下げられるミノ」)をラインを消さずに置いた1手目の報酬。消せるミノの種類が少ないほど重い:
++    /// `waste_lowering` × (高さ − 基準 + 1) ÷ 種類の数。既定値0で効かない
++    #[serde(default)]
++    pub waste_lowering: f32,
++    #[serde(default)]
++    pub waste_lowering_height: u32,
++    /// 【Tet AI Lab・D-254】0以外なら、`waste_lowering` でIミノを数えない(Iを置いても消さないことを減点しない。Iを
++    /// テトリスまで取っておく、縦の穴が4段そろう前にIで小さく消さない)。既定値0で効かない
++    #[serde(default)]
++    pub waste_lowering_skip_i: f32,
++    /// 【Tet AI Lab・D-259】0以外なら、穴(`holes`)と被さったマス(`cell_coveredness`)を、探索の根の盤面より増えた分だけで
++    /// 数える。せり上がったおじゃまの穴を早く掘ること自体には点を付けず、テトリス掘りなどで掘る手を選べるようにする。
++    /// 自分で作る穴は `closed_made` などの手ごとの減点で見る。既定値0で効かない
++    #[serde(default)]
++    pub holes_from_root: f32,
++    /// 【Tet AI Lab・D-261】0以外なら、穴(`holes`)と被さったマス(`cell_coveredness`)を、自分のブロックの行とおじゃまの行で
++    /// 分けて数える。自分の行の分はすべて数え、おじゃまの行の分は探索の根の盤面より増えた分(おじゃまの穴を新しくふさいだ分)を
++    /// すべて数え、根からあった分は `holes_gray_keep` の割合だけ数える(0なら数えない。1なら今までどおり)。既定値0で効かない
++    #[serde(default)]
++    pub holes_gray_root: f32,
++    #[serde(default)]
++    pub holes_gray_keep: f32,
++    /// 【Tet AI Lab・D-265】0以外なら、ドネイトを考える:見つかった T溝(`tslot`)に T を入れて2行以上消した後の盤面で
++    /// 穴と被さったマスを数え、TSD で開き直る穴(TSD の2行だけでふさいだ井戸など)は `donate_keep` の割合だけ数える
++    /// (0なら数えない)。TSD の後もふさがったままの穴はすべて数える。既定値0で効かない
++    #[serde(default)]
++    pub donate_holes: f32,
++    #[serde(default)]
++    pub donate_keep: f32,
++    /// 【Tet AI Lab・D-266】0以外なら、手ごとの閉じた穴(`closed_made`)・T溝以外の穴(`nonslot_made`)を数える時、ドネイトの
++    /// T溝(T を入れて2行以上消すと、その下にふさがっていた穴が開き直る溝)があれば、その TSD を打った後の盤面で数える
++    /// (ドネイトでふさいだ井戸を、閉じた穴として減点しない。溝を別のミノで埋めて井戸を閉じたら、その手で減点する)。既定値0で効かない
++    #[serde(default)]
++    pub donate_exempt: f32,
++    /// 【Tet AI Lab・D-266】ドネイトの T溝が無い盤面から、ある盤面にした手の点。既定値0で効かない
++    #[serde(default)]
++    pub donate_made: f32,
++    /// 【Tet AI Lab・D-273】葉の盤面で、T がホールドか NEXT にあるのに T溝(TSD・TST)が無い時の点。
++    /// 大きな技の後に次の T溝を組まずに T を持ち続ける・1段消しに行くのを減らす。既定値0で効かない
++    #[serde(default)]
++    pub tslot_missing: f32,
++    /// 【Tet AI Lab・D-274】葉の盤面に T溝が無く、T がホールドか NEXT にある時、T 以外のミノを1つ真上から落とすと
++    /// TSD の溝(T を入れて2行以上消える溝)になる置き方があれば(組みかけの T溝)、この点。既定値0で効かない
++    #[serde(default)]
++    pub tslot_near: f32,
++    /// 【Tet AI Lab・KasugAI tu】高い時(置く前の盤面の高さが `idle_single_height` 以上)に、火力の出ない1ライン消しをした手の
++    /// 報酬: `idle_single` × (高さ − 基準 + 1)。消える演出の時間だけ相手への対応が遅れる(ユーザー、D-147)。既定値0で効かない
++    #[serde(default)]
++    pub idle_single: f32,
++    #[serde(default)]
++    pub idle_single_height: u32,
++    /// 【Tet AI Lab・KasugAI tu】高さの帯ごとの、1手あたりの報酬(ユーザー、D-152)。読み筋の手ごとに、置いた後の盤面の高さが
++    /// `band_high_height` 以上なら `band_high`、`band_mid_height` 以上なら `band_mid` を足す。上がる時も下がる時も同じ物差し
++    /// なので、境目を行き来して点を稼ぐことはできない。手ごとに足すので、早く低い帯へ戻るほど得になる(人は高い時に1手が
++    /// 遅くなる: 録画で15段以上は約2.5倍)。既定値0で効かない
++    #[serde(default)]
++    pub band_high: f32,
++    #[serde(default)]
++    pub band_high_height: u32,
++    #[serde(default)]
++    pub band_mid: f32,
++    #[serde(default)]
++    pub band_mid_height: u32,
++    /// 今の盤面(読みの出発点)の高さがこれ以上の時だけ `band_high`・`band_mid` を使う(D-156)。0 ならいつも使う
++    #[serde(default)]
++    pub band_root_height: u32,
+     /// 横方向に「埋まり↔空き」が切り替わる回数(凸凹の目安)
+     pub row_transitions: f32,
+     pub height: f32,
+@@ -35,6 +119,29 @@ pub struct Weights {
+     pub height_upper_quarter: f32,
+     /// 一番低い列を井戸とみなしたときの、テトリスで消せる深さ
+     pub tetris_well_depth: f32,
++    /// 【Tet AI Lab・D-312、本家 v1.2.0（f196c96）から移した】テトリスの井戸(一番低い列)が端の列にある時、井戸の深さ1段あたり(4段まで)。
++    /// 端に I を入れるテトリスは積みやすいが、井戸の上に TSD ドネイトの溝を作れない(T の軸は端の列に置けない)
++    #[serde(default)]
++    pub well_edge: f32,
++    /// 井戸が端から2列目にある時、井戸の深さ1段あたり(4段まで)。外側の1列が幅1の溝になり、I を取り合う
++    #[serde(default)]
++    pub well_second: f32,
++    /// 【Tet AI Lab・D-325】見えているミノの先で REN がどれだけ続くか(`outlook`、次の3ミノ)を点にする。どちらも既定値0で効かない。
++    /// B: 読みの最後で REN の途中なら、その先で増える REN 表の攻撃の平均に、`combo_attack` × これ
++    #[serde(default)]
++    pub ren_ahead: f32,
++    /// 上を使う、読みの最後までに続けて消した回数の下限(5REN なら 6)
++    #[serde(default)]
++    pub ren_ahead_min: u32,
++    /// A: 5REN 以上で読みが終わり、1列だけ空いた行の空きがふさがっていて(`dig_blocked`)、先の攻撃の平均が
++    /// `ren_trap_need` 段に届かない時、その REN で出した REN 表の攻撃 × `combo_attack` × これ を引く(正の値。1 で REN の点を打ち消す)
++    #[serde(default)]
++    pub ren_trap: f32,
++    #[serde(default)]
++    pub ren_trap_need: f32,
++    /// 上を使わない高さ(今の盤面の高さ＋予告がこれ以上)。0 ならいつも使う
++    #[serde(default)]
++    pub ren_trap_max_danger: u32,
+     /// T溝に T を入れたときに消える行数(0〜3)ごとの点
+     pub tslot: [f32; 4],
+     pub has_back_to_back: f32,
+@@ -271,6 +378,25 @@ pub struct Weights {
+     /// 迎え撃ちの間だけ使う重み一式(設定ファイルの [counter] の表)。あれば、相手の C4W に間に合わない時に早撃ちの代わりに使う
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub counter: Option<Box<Weights>>,
++    /// 【Tet AI Lab・D-278】REN がつながりそうな局面で使う重み一式(設定ファイルの [ren_mode] の表)。見えているミノで
++    /// 毎手ラインを消し続けられる回数(`aim::downstack_ren`、今続いている分を含む)が `ren_mode_min` 以上なら、この重みで考える
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub ren_mode: Option<Box<Weights>>,
++    #[serde(default)]
++    pub ren_mode_min: u32,
++    /// 0以外なら、今 REN が続いている(直前の手で消した)時だけ `ren_mode` に切り替える
++    #[serde(default)]
++    pub ren_mode_only_in_ren: f32,
++    /// 【D-280】0以外なら、`ren_mode_min` と比べる回数に、見えているミノを使い切っても消し続けられた時の、その先の
++    /// 「上から入れれば消せる行」(`aim::downstack_ren_ext`)の数を足す。`ren_mode_min_visible` は見えているミノでの回数の下限
++    #[serde(default)]
++    pub ren_mode_extra: f32,
++    #[serde(default)]
++    pub ren_mode_min_visible: u32,
++    /// 【D-280】1以上なら、盤面に T溝(TSD・TST)もテトリスの準備(井戸の列だけ空いた行が3段以上)も無い(火力が作れない)時は、
++    /// 見えているミノで続けて消せる回数がこれ以上で `ren_mode` に切り替える。0 なら使わない
++    #[serde(default)]
++    pub ren_mode_min_no_attack: u32,
+ }
+ 
+ /// 盤面の評価に渡す、局面ごとの値。
+@@ -278,6 +404,8 @@ pub struct Weights {
+ pub struct EvalContext {
+     /// 今後使える T の目安(T溝の評価を何回まで重ねるか)
+     pub t_available: usize,
++    /// 【Tet AI Lab・D-273】ホールドと NEXT に見えている T の数(`t_available` と違い 1 に切り上げない)
++    pub t_known: usize,
+     /// 予告の影響(高さに上乗せする)
+     pub garbage: Garbage,
+     /// この局面の REN の状態(続けて消した回数。0 なら REN 中でない)
+@@ -290,6 +418,13 @@ pub struct EvalContext {
+     pub strategy: Strategy,
+     /// C4W を使わない(中あけの項目を使わない。`Root::no_c4w`。2026-11-13)
+     pub no_c4w: bool,
++    /// 【Tet AI Lab・D-259】探索の根の盤面の穴の数と被さったマスの数(`holes_from_root` の時に使う)
++    pub root_holes: u32,
++    pub root_coveredness: u32,
++    /// 【Tet AI Lab・D-261】盤面の下から何行がおじゃまの行か(`holes_gray_root` の時に使う)と、根の盤面のおじゃまの行の穴と被さったマス
++    pub garbage_rows: u32,
++    pub root_gray_holes: u32,
++    pub root_gray_coveredness: u32,
+ }
+ 
+ /// 相手の情報から作る、評価に使う値(探索の最初に1回だけ計算する)。
+@@ -347,11 +482,41 @@ impl Default for Weights {
+             cell_coveredness: -0.2,
+             max_cell_covered_height: 6,
+             holes: -1.5,
++            nonslot_made: 0.0,
++            closed_made: 0.0,
++            closed_grace: 0,
++            closed_grace_keep: 0.0,
++            waste_lowering: 0.0,
++            waste_lowering_height: 0,
++            waste_lowering_skip_i: 0.0,
++            holes_from_root: 0.0,
++            holes_gray_root: 0.0,
++            holes_gray_keep: 0.0,
++            donate_holes: 0.0,
++            donate_keep: 0.0,
++            donate_exempt: 0.0,
++            donate_made: 0.0,
++            tslot_missing: 0.0,
++            tslot_near: 0.0,
++            idle_single: 0.0,
++            idle_single_height: 0,
++            band_high: 0.0,
++            band_high_height: 0,
++            band_mid: 0.0,
++            band_mid_height: 0,
++            band_root_height: 0,
+             row_transitions: -0.2,
+             height: -0.4,
+             height_upper_half: -1.5,
+             height_upper_quarter: -5.0,
+             tetris_well_depth: 0.3,
++            well_edge: 0.0,
++            well_second: 0.0,
++            ren_ahead: 0.0,
++            ren_ahead_min: 0,
++            ren_trap: 0.0,
++            ren_trap_need: 0.0,
++            ren_trap_max_danger: 0,
+             tslot: [0.1, 1.5, 2.0, 4.0],
+             has_back_to_back: 0.5,
+             wasted_t: -1.5,
+@@ -431,6 +596,12 @@ impl Default for Weights {
+             counter_cancel: 0.0,
+             counter_sent: 0.0,
+             counter: None,
++            ren_mode: None,
++            ren_mode_min: 0,
++            ren_mode_only_in_ren: 0.0,
++            ren_mode_extra: 0.0,
++            ren_mode_min_visible: 0,
++            ren_mode_min_no_attack: 0,
+         }
+     }
+ }
+@@ -524,6 +695,19 @@ pub fn evaluate(w: &Weights, rules: &Rules, board: &Board, back_to_back: bool, c
+ 
+     // T溝: 見つかった溝に T を入れたと仮定し、消える行数で点を付ける(2行以上消えるなら消して次を探す)
+     let mut b = *board;
++    // 【D-273】T を持っているのに T溝が無い
++    if (w.tslot_missing != 0.0 || w.tslot_near != 0.0)
++        && ctx.t_known > 0
++        && tslot_left(board).is_none()
++        && tslot_right(board).is_none()
++        && shape::tst_slots(board).is_empty()
++    {
++        e += w.tslot_missing;
++        // 【D-274】組みかけの T溝
++        if w.tslot_near != 0.0 && tslot_near(board) {
++            e += w.tslot_near;
++        }
++    }
+     for _ in 0..t_available {
+         let Some(loc) = tslot_left(&b).or_else(|| tslot_right(&b)) else { break };
+         let mut filled = b;
+@@ -537,20 +721,41 @@ pub fn evaluate(w: &Weights, rules: &Rules, board: &Board, back_to_back: bool, c
+     }
+ 
+     // 穴と、穴の上に被さったマス
+-    let mut holes = 0;
+-    let mut coveredness = 0;
+-    for &c in &board.cols {
+-        let height = 64 - c.leading_zeros();
+-        let mut h = !c & ((1u64 << height) - 1);
+-        holes += h.count_ones();
+-        while h != 0 {
+-            let y = h.trailing_zeros();
+-            coveredness += (height - y).min(w.max_cell_covered_height);
+-            h &= h - 1;
++    if w.holes_gray_root != 0.0 {
++        // 【D-261】自分の行はすべて、おじゃまの行は根より増えた分をすべて・根からあった分を `holes_gray_keep` の割合で数える
++        let (own_h, own_c, gray_h, gray_c) = split_hole_counts(w, board, ctx.garbage_rows);
++        let part = |now: u32, root: u32| now.saturating_sub(root) as f32 + now.min(root) as f32 * w.holes_gray_keep;
++        e += w.holes * (own_h as f32 + part(gray_h, ctx.root_gray_holes));
++        e += w.cell_coveredness * (own_c as f32 + part(gray_c, ctx.root_gray_coveredness));
++    } else {
++        let mut holes = 0;
++        let mut coveredness = 0;
++        for &c in &board.cols {
++            let height = 64 - c.leading_zeros();
++            let mut h = !c & ((1u64 << height) - 1);
++            holes += h.count_ones();
++            while h != 0 {
++                let y = h.trailing_zeros();
++                coveredness += (height - y).min(w.max_cell_covered_height);
++                h &= h - 1;
++            }
++        }
++        let (holes, coveredness) = if w.holes_from_root != 0.0 {
++            (holes.saturating_sub(ctx.root_holes), coveredness.saturating_sub(ctx.root_coveredness))
++        } else {
++            (holes, coveredness)
++        };
++        if w.donate_holes != 0.0 && b != *board {
++            // 【D-265】T溝に T を入れて消した後の盤面(`b`)で開き直る穴は `donate_keep` の割合だけ数える
++            let (after_h, after_c) = hole_counts(w, &b);
++            let part = |now: u32, after: u32| after.min(now) as f32 + now.saturating_sub(after) as f32 * w.donate_keep;
++            e += w.holes * part(holes, after_h);
++            e += w.cell_coveredness * part(coveredness, after_c);
++        } else {
++            e += w.holes * holes as f32;
++            e += w.cell_coveredness * coveredness as f32;
+         }
+     }
+-    e += w.holes * holes as f32;
+-    e += w.cell_coveredness * coveredness as f32;
+ 
+     // テトリスの井戸の深さ
+     let (well_x, well_h) = (0..WIDTH).map(|x| (x, board.column_height(x))).min_by_key(|&(_, h)| h).unwrap();
+@@ -558,6 +763,15 @@ pub fn evaluate(w: &Weights, rules: &Rules, board: &Board, back_to_back: bool, c
+         board.cols.iter().enumerate().filter(|&(x, _)| x != well_x).fold(!0u64, |acc, (_, &c)| acc & c);
+     let depth = (full_except_well >> well_h).trailing_ones();
+     e += w.tetris_well_depth * depth as f32;
++    // 井戸の列の位置(端の列・端から2列目は TSD ドネイトと両立しにくい。本家 v1.2.0、D-312)
++    if depth > 0 {
++        let d = depth.min(4) as f32;
++        match well_x.min(WIDTH - 1 - well_x) {
++            0 => e += w.well_edge * d,
++            1 => e += w.well_second * d,
++            _ => {}
++        }
++    }
+ 
+     // 高さ(予告の分を上乗せ)
+     e += w.pending_garbage * garbage.pending as f32;
+@@ -781,6 +995,265 @@ pub fn opponent_threat(rules: &Rules, board: &Board, gauge: u32, back_to_back: b
+     best + gauge
+ }
+ 
++/// T溝に T を入れると埋まるマス(列ごとのビット)。横向きの溝は左右の屋根それぞれ一番左の1つ、TST の溝はすべて。
++pub fn slot_cells(board: &Board) -> [u64; WIDTH] {
++    let mut mask = [0u64; WIDTH];
++    let mut add = |loc: &PieceLocation| {
++        for (x, y) in loc.cells() {
++            if (0..WIDTH as i8).contains(&x) && (0..64).contains(&y) {
++                mask[x as usize] |= 1 << y;
++            }
++        }
++    };
++    for loc in shape::tst_slots(board) {
++        add(&loc);
++    }
++    for loc in [tslot_left(board), tslot_right(board)].into_iter().flatten() {
++        add(&loc);
++    }
++    mask
++}
++
++/// T溝以外の穴を増やした手の報酬(`nonslot_made` × 増えた数)と、閉じた穴を増やした手の報酬(`closed_made` × 増えた数)。
++pub fn nonslot_made_value(w: &Weights, before: &Board, after: &Board) -> f32 {
++    let mut r = 0.0;
++    // 【D-266】ドネイトの T溝があれば、その TSD を打った後の盤面で数える
++    let (db, da) = if w.donate_exempt != 0.0 || w.donate_made != 0.0 { (donation_board(before), donation_board(after)) } else { (None, None) };
++    let (eb, ea) = if w.donate_exempt != 0.0 { (db.unwrap_or(*before), da.unwrap_or(*after)) } else { (*before, *after) };
++    if w.nonslot_made != 0.0 {
++        let (b, a) = (nonslot_holes(&eb), nonslot_holes(&ea));
++        r += w.nonslot_made * a.saturating_sub(b) as f32;
++    }
++    if w.closed_made != 0.0 && w.closed_grace == 0 {
++        let (b, a) = (closed_holes(&eb), closed_holes(&ea));
++        r += w.closed_made * a.saturating_sub(b) as f32;
++    }
++    if w.donate_made != 0.0 && db.is_none() && da.is_some() {
++        r += w.donate_made;
++    }
++    r
++}
++
++/// 【Tet AI Lab・D-280】火力の形がある(T溝か、井戸の列だけ空いた行が3段以上続くテトリスの準備)
++pub fn attack_ready(board: &Board) -> bool {
++    if tslot_left(board).is_some() || tslot_right(board).is_some() || !shape::tst_slots(board).is_empty() {
++        return true;
++    }
++    let (well_x, well_h) = (0..WIDTH).map(|x| (x, board.column_height(x))).min_by_key(|&(_, h)| h).unwrap();
++    let full_except_well = board.cols.iter().enumerate().filter(|&(x, _)| x != well_x).fold(!0u64, |acc, (_, &c)| acc & c);
++    (full_except_well >> well_h).trailing_ones() >= 3
++}
++
++/// 【Tet AI Lab・D-274】T 以外のミノ(O・I・L・J・S・Z)を1つ真上から落とすと、TSD の溝(`tslot_left`・`tslot_right`
++/// の溝で、T を入れると2行以上消える)ができる置き方があるか。落とす手はラインを消さないものだけ。回転入れは見ない。
++pub fn tslot_near(board: &Board) -> bool {
++    const PIECES: [(Piece, &[Rotation]); 6] = [
++        (Piece::O, &[Rotation::North]),
++        (Piece::I, &[Rotation::North, Rotation::East]),
++        (Piece::S, &[Rotation::North, Rotation::East]),
++        (Piece::Z, &[Rotation::North, Rotation::East]),
++        (Piece::L, &[Rotation::North, Rotation::East, Rotation::South, Rotation::West]),
++        (Piece::J, &[Rotation::North, Rotation::East, Rotation::South, Rotation::West]),
++    ];
++    let top = (board.max_height() as i8 + 3).min(tetrisai_core::board::HEIGHT as i8 - 3);
++    for (piece, rots) in PIECES {
++        for &rotation in rots {
++            for x in -1..=10i8 {
++                let loc = PieceLocation { piece, rotation, x, y: top };
++                if !board.fits(&loc) {
++                    continue;
++                }
++                let d = board.drop_distance(&loc);
++                let loc = PieceLocation { y: top - d, ..loc };
++                let mut b = *board;
++                b.place(&loc);
++                if b.full_lines() != 0 {
++                    continue;
++                }
++                if let Some(t) = tslot_left(&b).or_else(|| tslot_right(&b)) {
++                    let mut f = b;
++                    f.place(&t);
++                    if f.full_lines().count_ones() >= 2 {
++                        return true;
++                    }
++                }
++            }
++        }
++    }
++    false
++}
++
++/// 【Tet AI Lab・D-266】ドネイトの T溝があれば、T を入れて消した後の盤面。T溝(`tslot_left`・`tslot_right`)に T を入れて
++/// 2行以上消え、消したことで穴が減る(消した行より下の、ふさがっていた空きマスが開く)時だけ。
++pub fn donation_board(board: &Board) -> Option<Board> {
++    let loc = tslot_left(board).or_else(|| tslot_right(board))?;
++    let mut filled = *board;
++    filled.place(&loc);
++    let lines = filled.full_lines();
++    if lines.count_ones() < 2 {
++        return None;
++    }
++    let mut cleared = filled;
++    cleared.remove_lines(lines);
++    let count = |b: &Board| -> u32 { b.cols.iter().map(|&c| { let h = 64 - c.leading_zeros(); (!c & ((1u64 << h) - 1)).count_ones() }).sum() };
++    (count(&cleared) < count(&filled)).then_some(cleared)
++}
++
++/// 猶予つきの閉じた穴の減点(`closed_grace`)の、読み筋で待っている分。(増やす前の数, 増えた数, 期限の手の番号)
++#[derive(Clone, Copy, Debug, Default)]
++pub struct ClosedPending {
++    items: [(u8, u8, u8); 6],
++    len: u8,
++}
++
++impl ClosedPending {
++    /// `depth` 手目(0 から)を置いて閉じた穴の数が `before` → `after` になった。(新しい状態, 確定した報酬, 待っている分の仮の報酬)
++    pub fn step(&self, w: &Weights, depth: u32, before: u32, after: u32) -> (ClosedPending, f32, f32) {
++        let mut next = ClosedPending::default();
++        let mut charged = 0.0;
++        for &(base, n, deadline) in &self.items[..self.len as usize] {
++            if after <= base as u32 {
++                // 増やす前の数に戻った: 付けない(`closed_grace_keep` の割合だけ残す)
++                charged += w.closed_made * n as f32 * w.closed_grace_keep;
++                continue;
++            }
++            if depth >= deadline as u32 {
++                charged += w.closed_made * n as f32;
++                continue;
++            }
++            next.items[next.len as usize] = (base, n, deadline);
++            next.len += 1;
++        }
++        if after > before {
++            let n = (after - before).min(255) as u8;
++            if (next.len as usize) < next.items.len() {
++                next.items[next.len as usize] = (before.min(255) as u8, n, (depth + w.closed_grace).min(255) as u8);
++                next.len += 1;
++            } else {
++                charged += w.closed_made * n as f32;
++            }
++        }
++        let pending = next.items[..next.len as usize].iter().map(|&(_, n, _)| w.closed_made * n as f32).sum();
++        (next, charged, pending)
++    }
++}
++
++/// 高さの帯ごとの1手あたりの報酬(`band_high`・`band_mid`)。`height` は置いた後の盤面の高さ。
++pub fn band_value(w: &Weights, height: u32) -> f32 {
++    if w.band_high != 0.0 && height >= w.band_high_height {
++        w.band_high
++    } else if w.band_mid != 0.0 && height >= w.band_mid_height {
++        w.band_mid
++    } else {
++        0.0
++    }
++}
++
++/// 高い時の火力の出ない1ライン消しの報酬(`idle_single`)。`height` は置く前の盤面の高さ。
++pub fn idle_single_value(w: &Weights, height: u32, result: &ClearResult) -> f32 {
++    if w.idle_single == 0.0 || height < w.idle_single_height || result.lines != 1 || result.attack != 0 || result.perfect_clear {
++        return 0.0;
++    }
++    w.idle_single * (height + 1 - w.idle_single_height) as f32
++}
++
++/// 今の盤面で、置いてラインを1段以上消せる置き方があるミノ(`Piece::ALL` の順のビット)。
++pub fn lowering_pieces(board: &Board, spawn: tetrisai_core::movegen::Spawn) -> u8 {
++    let mut mask = 0u8;
++    let mut moves = Vec::new();
++    for (i, piece) in tetrisai_core::Piece::ALL.into_iter().enumerate() {
++        tetrisai_core::movegen::generate_into(board, piece, spawn, &mut moves);
++        if moves.iter().any(|mv| { let mut b = *board; b.place(&mv.placement.location); b.full_lines() != 0 }) {
++            mask |= 1 << i;
++        }
++    }
++    mask
++}
++
++/// 【Tet AI Lab・D-259】盤面の穴の数と、穴の上に被さったマスの数(`evaluate` と同じ数え方)
++pub fn hole_counts(w: &Weights, board: &Board) -> (u32, u32) {
++    let mut holes = 0;
++    let mut coveredness = 0;
++    for &c in &board.cols {
++        let height = 64 - c.leading_zeros();
++        let mut h = !c & ((1u64 << height) - 1);
++        holes += h.count_ones();
++        while h != 0 {
++            let y = h.trailing_zeros();
++            coveredness += (height - y).min(w.max_cell_covered_height);
++            h &= h - 1;
++        }
++    }
++    (holes, coveredness)
++}
++
++/// 【Tet AI Lab・D-261】穴と被さったマスを、自分の行(下から `garbage_rows` 行より上)とおじゃまの行に分けて数える
++/// (`evaluate` と同じ数え方)。戻り値は (自分の穴, 自分の被さり, おじゃまの穴, おじゃまの被さり)
++pub fn split_hole_counts(w: &Weights, board: &Board, garbage_rows: u32) -> (u32, u32, u32, u32) {
++    let gmask = if garbage_rows >= 64 { u64::MAX } else { (1u64 << garbage_rows) - 1 };
++    let (mut oh, mut oc, mut gh, mut gc) = (0, 0, 0, 0);
++    for &c in &board.cols {
++        let height = 64 - c.leading_zeros();
++        let mut h = !c & ((1u64 << height) - 1);
++        while h != 0 {
++            let y = h.trailing_zeros();
++            let cov = (height - y).min(w.max_cell_covered_height);
++            if gmask >> y & 1 != 0 {
++                gh += 1;
++                gc += cov;
++            } else {
++                oh += 1;
++                oc += cov;
++            }
++            h &= h - 1;
++        }
++    }
++    (oh, oc, gh, gc)
++}
++
++/// 【Tet AI Lab・D-261】`loc` を置いた後に残るおじゃまの行の数(おじゃまの行は盤面の下にまとまっている)
++pub fn garbage_rows_after(board: &Board, loc: &tetrisai_core::PieceLocation, garbage_rows: u32) -> u32 {
++    if garbage_rows == 0 {
++        return 0;
++    }
++    let mut b = *board;
++    b.place(loc);
++    let gmask = if garbage_rows >= 64 { u64::MAX } else { (1u64 << garbage_rows) - 1 };
++    garbage_rows - (b.full_lines() & gmask).count_ones()
++}
++
++/// 閉じた穴の数: 一番高い列より下の空きマスのうち、上の空きから空きマスを上下左右にたどって届かないもの。
++pub fn closed_holes(board: &Board) -> u32 {
++    let top = board.max_height().min(63);
++    let below = (1u64 << top) - 1;
++    let empty: [u64; WIDTH] = std::array::from_fn(|x| !board.cols[x] & ((1u64 << (top + 1)) - 1));
++    // 一番上の段(top)は全部空きなので、そこから広げる
++    let mut reach: [u64; WIDTH] = std::array::from_fn(|x| empty[x] & (1u64 << top));
++    loop {
++        let mut changed = false;
++        for x in 0..WIDTH {
++            let mut r = reach[x];
++            loop {
++                let mut n = r | (r << 1) | (r >> 1);
++                if x > 0 { n |= reach[x - 1]; }
++                if x + 1 < WIDTH { n |= reach[x + 1]; }
++                n &= empty[x];
++                if n == r { break; }
++                r = n;
++            }
++            if r != reach[x] { reach[x] = r; changed = true; }
++        }
++        if !changed { break; }
++    }
++    (0..WIDTH).map(|x| (empty[x] & below & !reach[x]).count_ones()).sum()
++}
++
++/// T溝のマスを除いた穴(覆われた空きマス)の数。
++pub fn nonslot_holes(board: &Board) -> u32 {
++    let slots = slot_cells(board);
++    board.cols.iter().zip(slots).map(|(&c, slot)| (!c & ((1u64 << (64 - c.leading_zeros())) - 1) & !slot).count_ones()).sum()
++}
++
+ /// 左側に屋根がある T溝(CC2 の well_known_tslot_left と同じ)。
+ fn tslot_left(board: &Board) -> Option<PieceLocation> {
+     for x in 0..WIDTH - 2 {
+@@ -821,6 +1294,22 @@ mod tests {
+         Rules::ppt2()
+     }
+ 
++    #[test]
++    fn 井戸の列の位置で減点する() {
++        let w = Weights { well_edge: -2.0, well_second: -1.0, ..Weights::default() };
++        let base = Weights::default();
++        let ctx = EvalContext::default();
++        let diff = |rows: &[&str]| {
++            let b = Board::from_rows(rows);
++            evaluate(&w, &rules(), &b, false, &ctx) - evaluate(&base, &rules(), &b, false, &ctx)
++        };
++        assert!((diff(&["#########."; 3]) - -6.0).abs() < 1e-5, "端の列・深さ3");
++        assert!((diff(&[".#########"; 5]) - -8.0).abs() < 1e-5, "左の端も同じ。深さは4段まで");
++        assert!((diff(&["########.#"; 2]) - -2.0).abs() < 1e-5, "端から2列目・深さ2");
++        assert_eq!(diff(&["#######.##"; 4]), 0.0, "端から3列目は減点しない");
++        assert_eq!(diff(&["####.#####"; 4]), 0.0, "中央も減点しない");
++    }
++
+     #[test]
+     fn 穴があると評価が下がる() {
+         let w = Weights::default();
+@@ -1263,3 +1752,68 @@ tsd_stock = 1.0
+         assert!(count > 0);
+     }
+ }
++
++#[cfg(test)]
++mod nonslot_tests {
++    use super::*;
++
++    #[test]
++    fn t溝の穴は数えず_被せの穴は数える() {
++        // TSD の溝(左に屋根): 屋根の下の空きは T で埋まる
++        let tsd = Board::from_rows(&["##........", "#...######", "##.#######"]);
++        assert_eq!(nonslot_holes(&tsd), 0);
++        // J を寝かせて被せた穴: T では埋まらない
++        let over = Board::from_rows(&["###.......", "#.########"]);
++        assert_eq!(nonslot_holes(&over), 1);
++    }
++
++    #[test]
++    fn 閉じた穴だけを数える() {
++        // Z を平らに置いた下: 横から入れるので閉じていない
++        let open = Board::from_rows(&["...##.....", "....##...."]);
++        assert_eq!(closed_holes(&open), 0);
++        // J を寝かせて被せた穴: 閉じている
++        let closed = Board::from_rows(&["###.......", "#.########"]);
++        assert_eq!(closed_holes(&closed), 1);
++        assert_eq!(closed_holes(&Board::from_rows(&["#########."])), 0);
++    }
++
++    #[test]
++    fn 高さの帯ごとに1手あたりの点を付ける() {
++        let w = Weights { band_high: -2.0, band_high_height: 15, band_mid: -0.5, band_mid_height: 12, ..Weights::default() };
++        assert_eq!(band_value(&w, 11), 0.0);
++        assert_eq!(band_value(&w, 12), -0.5);
++        assert_eq!(band_value(&w, 14), -0.5);
++        assert_eq!(band_value(&w, 15), -2.0);
++        assert_eq!(band_value(&Weights::default(), 18), 0.0);
++    }
++
++    #[test]
++    fn 閉じた穴は猶予のうちに戻れば減点しない() {
++        let w = Weights { closed_made: -5.0, closed_grace: 2, ..Weights::default() };
++        let p = ClosedPending::default();
++        // 0手目で 0→1: 待ち(仮に -5)
++        let (p, c, pend) = p.step(&w, 0, 0, 1);
++        assert_eq!((c, pend), (0.0, -5.0));
++        // 1手目で 1→0: 戻った
++        let (q, c, pend) = p.step(&w, 1, 1, 0);
++        assert_eq!((c, pend), (0.0, 0.0));
++        let _ = q;
++        // 戻らないまま期限(2手目)を過ぎると確定
++        let (p2, c, _) = p.step(&w, 1, 1, 1);
++        let (_, c2, pend2) = p2.step(&w, 2, 1, 1);
++        assert_eq!((c, c2, pend2), (0.0, -5.0, 0.0));
++    }
++
++    #[test]
++    fn おじゃまの行と自分の行の穴を分けて数える() {
++        // 下2行がおじゃま(穴は x3・x6)、その上の自分の行に x1 の穴
++        let board = Board::from_rows(&["###.......", "#.##......", "######.###", "###.######"]);
++        let (oh, _, gh, _) = split_hole_counts(&Weights::default(), &board, 2);
++        assert_eq!((oh, gh), (1, 1));
++        // x6 に縦の I を入れると、おじゃまの行が1つ消えて残りは1行
++        let i = tetrisai_core::PieceLocation { piece: tetrisai_core::Piece::I, rotation: tetrisai_core::Rotation::East, x: 6, y: 3 };
++        assert_eq!(garbage_rows_after(&board, &i, 2), 1);
++        assert_eq!(garbage_rows_after(&board, &i, 0), 0);
++    }
++}
+\ No newline at end of file
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index a2afc44..be8766d 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -3,6 +3,7 @@
+ pub mod aim;
+ pub mod eval;
+ pub mod opening;
++pub mod outlook;
+ pub mod pco;
+ pub mod search;
+ pub mod shape;
+diff --git a/crates/engine/src/outlook.rs b/crates/engine/src/outlook.rs
+new file mode 100644
+index 0000000..becbeed
+--- /dev/null
++++ b/crates/engine/src/outlook.rs
+@@ -0,0 +1,158 @@
++//! 【Tet AI Lab・D-325】見えているミノの先で、REN がどれだけ続くかを実際に置いて調べる。
++//!
++//! 読みの最後の局面から、次に来うるミノ(見えている残り、その後は7種1巡の残り)と HOLD で毎手ラインを消し続けた時に
++//! 増える REN 表の攻撃の平均を求める。ミノの順番ごとに一番長く続く置き方を選ぶ(実際には NEXT が見えているため)。
++use std::collections::HashMap;
++
++use tetrisai_core::{generate_into, Board, Move, Piece, Rules, Spawn};
++
++/// 1つのミノで、消せる置き方をいくつまで試すか(1段だけ消す手を先に。3 でほぼ全部と同じ: 案の検証)
++const BRANCHES: usize = 3;
++
++/// 1列だけ空いていてほかが埋まった行(おじゃまなど)のうち一番上のものの、空きの真上がふさがっているか。
++/// そういう行が無ければ(掘り切った盤面など) false。
++pub fn dig_blocked(board: &Board) -> bool {
++    let h = board.max_height();
++    for y in (0..h).rev() {
++        let mut gap = None;
++        let mut n = 0;
++        for x in 0..10 {
++            if board.cols[x] >> y & 1 == 0 {
++                n += 1;
++                gap = Some(x);
++            }
++        }
++        if n == 1 {
++            return board.cols[gap.unwrap()] >> (y + 1) != 0;
++        }
++    }
++    false
++}
++
++pub struct Outlook<'a> {
++    rules: &'a Rules,
++    spawn: Spawn,
++    clears: HashMap<(Board, Piece), Vec<Board>>,
++    moves: Vec<Move>,
++}
++
++impl<'a> Outlook<'a> {
++    pub fn new(rules: &'a Rules) -> Self {
++        Outlook { rules, spawn: rules.spawn(), clears: HashMap::new(), moves: Vec::new() }
++    }
++
++    /// `piece` でラインを消せる置き方の、消した後の盤面(少ない段の手から、`BRANCHES` まで)
++    fn clearing(&mut self, board: &Board, piece: Piece) -> Vec<Board> {
++        if let Some(v) = self.clears.get(&(*board, piece)) {
++            return v.clone();
++        }
++        let mut out: Vec<(u32, Board)> = Vec::new();
++        // あと4マス以内でそろう行が無ければ、どう置いても消えない
++        let h = board.max_height();
++        let near = (0..h).any(|y| (0..10).filter(|&x| board.cols[x] >> y & 1 == 0).count() <= 4);
++        if near {
++            generate_into(board, piece, self.spawn, &mut self.moves);
++            for m in &self.moves {
++                let mut b = *board;
++                b.place(&m.placement.location);
++                let lines = b.clear_full_lines();
++                if lines > 0 && !out.iter().any(|(_, o)| *o == b) {
++                    out.push((lines, b));
++                }
++            }
++            // 同じ段数なら、低く残る手から
++            out.sort_by_key(|(l, b)| (*l, b.max_height()));
++            out.truncate(BRANCHES);
++        }
++        let v: Vec<Board> = out.into_iter().map(|(_, b)| b).collect();
++        self.clears.insert((*board, piece), v.clone());
++        v
++    }
++
++    /// `seq` の順に来る時、毎手消し続けられる最大の回数
++    fn longest(&mut self, board: &Board, hold: Option<Piece>, seq: &[Piece]) -> usize {
++        let Some((&current, rest)) = seq.split_first() else { return 0 };
++        let mut best = 0;
++        let options = [(current, hold), (hold.unwrap_or(current), Some(current))];
++        for (i, &(piece, next_hold)) in options.iter().enumerate() {
++            if i == 1 && (hold.is_none() || hold == Some(current)) {
++                continue;
++            }
++            for b in self.clearing(board, piece) {
++                best = best.max(1 + self.longest(&b, next_hold, rest));
++                if best == seq.len() {
++                    return best;
++                }
++            }
++        }
++        best
++    }
++
++    /// これから `plies` 手のうちに REN で増える攻撃の平均。`consecutive_clears` は今まで続けて消した回数、
++    /// `known` は見えていてまだ使っていないミノ、`bag` はその後の1巡の残り(空なら新しい1巡)。
++    pub fn expected(&mut self, board: &Board, hold: Option<Piece>, known: &[Piece], bag: &[Piece], consecutive_clears: u32, plies: usize) -> f32 {
++        let gain: Vec<f32> = (0..=plies)
++            .scan(0.0, |sum, k| {
++                if k > 0 {
++                    *sum += self.rules.combo_attack(consecutive_clears + k as u32 - 1) as f32;
++                }
++                Some(*sum)
++            })
++            .collect();
++        let known = &known[..known.len().min(plies)];
++        let (mut total, mut count) = (0.0, 0u32);
++        let mut seq = known.to_vec();
++        self.sequences(board, hold, &mut seq, bag, plies, &gain, &mut total, &mut count);
++        total / count.max(1) as f32
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn sequences(&mut self, board: &Board, hold: Option<Piece>, seq: &mut Vec<Piece>, bag: &[Piece], plies: usize, gain: &[f32], total: &mut f32, count: &mut u32) {
++        if seq.len() >= plies {
++            *total += gain[self.longest(board, hold, seq)];
++            *count += 1;
++            return;
++        }
++        let from: Vec<Piece> = if bag.is_empty() { Piece::ALL.to_vec() } else { bag.to_vec() };
++        for (i, &p) in from.iter().enumerate() {
++            let mut left = from.clone();
++            left.remove(i);
++            seq.push(p);
++            self.sequences(board, hold, seq, &left, plies, gain, total, count);
++            seq.pop();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn 掘る行の空きがふさがっているか() {
++        assert!(!dig_blocked(&Board::from_rows(&[".........."])), "空の盤面");
++        assert!(!dig_blocked(&Board::from_rows(&["##........", "####.#####", "#.########"])), "上が開いている");
++        assert!(dig_blocked(&Board::from_rows(&["..###.....", "####.#####", "####.#####"])), "上がふさがっている");
++        assert!(!dig_blocked(&Board::from_rows(&["##..######", "###...####"])), "1列だけ空いた行が無い(掘り切った)");
++    }
++
++    #[test]
++    fn 続けて消せる見込みを数える() {
++        let rules = Rules::ppt2();
++        let mut o = Outlook::new(&rules);
++        // 掘り切った盤面では続かない
++        assert_eq!(o.expected(&Board::from_rows(&["##........"]), Some(Piece::T), &[], &[], 6, 3), 0.0);
++        // 右端が空いた4段に、見えている I(縦)で1回だけ消える: 6REN の3段だけ
++        let well = Board::from_rows(&["#########."; 4]);
++        assert_eq!(o.expected(&well, None, &[Piece::I, Piece::O, Piece::O], &[], 6, 3), 3.0);
++        // O は右端の溝に入らない
++        assert_eq!(o.expected(&well, None, &[Piece::O, Piece::O, Piece::O], &[], 6, 3), 0.0);
++        // HOLD の I を使える
++        assert_eq!(o.expected(&well, Some(Piece::I), &[Piece::O, Piece::O, Piece::O], &[], 6, 3), 3.0);
++        // 見えているミノが無ければ、1巡の残りの全部の順番の平均。残りが I だけなら最初の1手は必ず I
++        assert_eq!(o.expected(&well, None, &[], &[Piece::I], 6, 1), 3.0);
++        let mean = o.expected(&well, None, &[], &[], 6, 1);
++        // 右端の溝に縦に引っ掛けて消せるのは I・J・L・T と S・Z の片方の5種
++        assert!((mean - 3.0 * 5.0 / 7.0).abs() < 1e-5, "7種のうち5種: {mean}");
++    }
++}
+diff --git a/crates/engine/src/search.rs b/crates/engine/src/search.rs
+index 4c8b743..78413bf 100644
+--- a/crates/engine/src/search.rs
++++ b/crates/engine/src/search.rs
+@@ -72,6 +72,8 @@ pub struct Root {
+     pub opening_well: bool,
+     /// C4W を使わない(中あけの評価・REN を切った手の減点を使わない。`OpeningTracker::bans_c4w`。2026-11-13)
+     pub no_c4w: bool,
++    /// 【Tet AI Lab・D-261】盤面の下から何行がおじゃまの行か(bot が TBP の盤面の色かせり上がりの前後から求める。0 なら分からないか無い)
++    pub garbage_rows: u32,
+ }
+ 
+ impl Root {
+@@ -118,6 +120,7 @@ impl Root {
+             }
+             false
+         };
++        self.garbage_rows = crate::eval::garbage_rows_after(&self.state.board, &placement.location, self.garbage_rows);
+         self.state.apply(placement, rules);
+         ok
+     }
+@@ -157,7 +160,7 @@ pub struct SearchResult {
+ const LOCK_OUT_Y: i8 = 20;
+ 
+ /// 同じ局面をまとめるための鍵(盤面・HOLD・次のミノの位置・B2B・REN・予告の片付いた量・せり上がった量・届く攻撃)。
+-type NodeKey = (Board, Option<Piece>, usize, bool, u32, u32, u32, u32, u32, u8);
++type NodeKey = (Board, Option<Piece>, usize, bool, u32, u32, u32, u32, u32, u8, u32);
+ 
+ struct Node {
+     state: PlayerState,
+@@ -182,9 +185,31 @@ struct Node {
+     burst: u32,
+     /// この局面までに1回にまとめて届く攻撃の最大
+     chunk: u32,
++    /// 置いた後の閉じた穴の数と、猶予つきの減点で待っている分(`closed_grace`)
++    closed: u32,
++    closed_pending: crate::eval::ClosedPending,
+     /// 序盤のテンプレの図どおりに置き続けているか。0 なら外れた。1 以上なら 1 + これまでに撃った回数(テンプレを選んでからの合計)。
+     /// 【2026-11-08・ユーザー】撃った回数が `TEMPLATE_CLEARS` に届くまで(TST→TSD)続ける。
+     on_template: u8,
++    /// 【Tet AI Lab・D-261】盤面の下から何行がおじゃまの行か
++    garbage_rows: u32,
++}
++
++/// 【D-278・D-280】REN 用の重み一式に切り替えるか
++fn ren_mode_score(root: &Root, rules: &Rules, weights: &Weights) -> bool {
++    // 【D-280】火力の形が無ければ、短めの REN でも切り替える
++    if weights.ren_mode_min_no_attack > 0
++        && !crate::eval::attack_ready(&root.state.board)
++        && crate::aim::downstack_ren(root, rules).0 >= weights.ren_mode_min_no_attack
++    {
++        return true;
++    }
++    if weights.ren_mode_extra != 0.0 {
++        let (n, open, extra) = crate::aim::downstack_ren_ext(root, rules);
++        n >= weights.ren_mode_min_visible && n + if open { extra } else { 0 } >= weights.ren_mode_min
++    } else {
++        crate::aim::downstack_ren(root, rules).0 >= weights.ren_mode_min
++    }
+ }
+ 
+ /// 1手置いた後の予告の状態 (consumed, risen)。`depth` はこの手が何手目か(0 から)。
+@@ -254,6 +279,17 @@ pub fn search(
+         (crate::strategy::Strategy::Counter, _, Some(counter)) => counter.as_ref(),
+         _ => weights,
+     };
++    // 【Tet AI Lab・D-278】REN がつながりそうなら REN 用の重み一式で考える(テンプレの間は使わない)
++    let weights = match &weights.ren_mode {
++        Some(ren)
++            if !root.opening.is_active()
++                && (weights.ren_mode_only_in_ren == 0.0 || root.state.consecutive_clears > 0)
++                && ren_mode_score(root, rules, weights) =>
++        {
++            ren.as_ref()
++        }
++        _ => weights,
++    };
+     // 【2026-11-09】開幕パフェの間は、pco.rs が選んだ位置に置く(入らなければふつうに考える)
+     if let Opening::Pco(loc) = &root.opening {
+         if let Some(mv) = crate::pco::to_move(&root.state.board, &crate::pco::Action { loc: *loc }, rules) {
+@@ -281,7 +317,10 @@ pub fn search(
+         outgoing: 0,
+         burst: if root.state.consecutive_clears > 0 { root.gauge } else { 0 },
+         chunk: 0,
++        closed: if weights.closed_grace > 0 { crate::eval::closed_holes(&root.state.board) } else { 0 },
++        closed_pending: Default::default(),
+         on_template: if let Opening::Template(t) = &root.opening { 1 + t.clears as u8 } else { 0 },
++        garbage_rows: root.garbage_rows,
+     }]];
+     let incoming_total: u32 = root.incoming.iter().map(|g| g.lines).sum();
+     let battle = BattleContext {
+@@ -301,6 +340,34 @@ pub fn search(
+         opponent_cancel: root.opponent.map_or(0, |o| crate::eval::opponent_cancel(rules, o.gauge)),
+         own_danger: root.state.board.max_height() + incoming_total,
+     };
++    // 【Tet AI Lab・KasugAI tu】高い時に下げられるミノを積みに使った1手目の減点(`waste_lowering`)。1手目だけなので根で1回求める
++    let danger = root.state.board.max_height() + incoming_total;
++    // 【Tet AI Lab・D-259】根の盤面の穴(`holes_from_root`)
++    let (root_holes, root_coveredness) = crate::eval::hole_counts(weights, &root.state.board);
++    // 【Tet AI Lab・D-261】根の盤面のおじゃまの行の穴(`holes_gray_root`)
++    let (_, _, root_gray_holes, root_gray_coveredness) = crate::eval::split_hole_counts(weights, &root.state.board, root.garbage_rows);
++    let lowering = if weights.waste_lowering != 0.0 && danger >= weights.waste_lowering_height {
++        let mask = crate::eval::lowering_pieces(&root.state.board, spawn);
++        // 【Tet AI Lab・D-254】`waste_lowering_skip_i` ならIを数えない
++        if weights.waste_lowering_skip_i != 0.0 {
++            let i = Piece::ALL.iter().position(|&p| p == Piece::I).unwrap_or(0);
++            mask & !(1u8 << i)
++        } else {
++            mask
++        }
++    } else {
++        0
++    };
++    let waste_lowering = |piece: Piece, lines: u32| -> f32 {
++        let i = Piece::ALL.iter().position(|&p| p == piece).unwrap_or(0);
++        if lowering & (1 << i) == 0 || lines > 0 {
++            return 0.0;
++        }
++        weights.waste_lowering * (danger + 1 - weights.waste_lowering_height) as f32 / lowering.count_ones() as f32
++    };
++    // 【Tet AI Lab・D-156】高さの帯の減点は、今の盤面が `band_root_height` 以上の時だけ
++    let band_on = root.state.board.max_height() >= weights.band_root_height;
++    let band = |height: u32| if band_on { crate::eval::band_value(weights, height) } else { 0.0 };
+     let mut nodes = 0u64;
+     let mut moves = Vec::with_capacity(64);
+ 
+@@ -353,6 +420,7 @@ pub fn search(
+                     }
+                     let off_template = template_only && !allowed.contains(&mv.placement);
+                     let mut state = parent.state;
++                    let garbage_rows = crate::eval::garbage_rows_after(&state.board, &mv.placement.location, parent.garbage_rows);
+                     let result = state.apply(&mv.placement, rules);
+                     // 図に無くても、Tスピンダブル以上とパフェは撃てる(消えた後の図と撃ち方がずれると、撃つ手が図に無い手に
+                     // なる。縛るだけだと TST→TSD が 43% → 29%、TST→TSD→パフェが 21% → 15% に減った: 対戦シミュレーター)
+@@ -388,6 +456,10 @@ pub fn search(
+                             0.0
+                         }
+                         + reward(weights, rules, mv, &result)
++                        + if root.opening.is_active() { 0.0 } else { crate::eval::nonslot_made_value(weights, &parent.state.board, &state.board) }
++                        + if depth == 0 { waste_lowering(piece, result.lines) } else { 0.0 }
++                        + crate::eval::idle_single_value(weights, parent.state.board.max_height(), &result)
++                        + band(state.board.max_height())
+                         + if root.no_c4w { 0.0 } else { ren_cut_value(weights, parent.state.consecutive_clears, result.lines, &state.board) }
+                         + rival_fire_value(weights, root.strategy, parent.state.consecutive_clears, result.lines, &parent.state.board, battle.opponent_rows)
+                         + if root.opening.is_active() {
+@@ -439,14 +511,30 @@ pub fn search(
+                     let our_top = state.board.max_height() + risen + pending;
+                     let ctx = EvalContext {
+                         t_available,
++                        t_known,
+                         garbage,
+                         consecutive_clears: state.consecutive_clears,
+                         opponent_rows: battle.opponent_rows,
+                         opening: root.opening.is_active() && !root.opening_well,
+                         strategy: root.strategy,
+                         no_c4w: root.no_c4w,
++                        root_holes,
++                        root_coveredness,
++                        garbage_rows,
++                        root_gray_holes,
++                        root_gray_coveredness,
++                    };
++                    // 【D-161】猶予つきの閉じた穴の減点
++                    let (closed, closed_pending, closed_pend) = if weights.closed_grace > 0 && weights.closed_made != 0.0 && !root.opening.is_active() {
++                        let c = crate::eval::closed_holes(&state.board);
++                        let (p, charged, pend) = parent.closed_pending.step(weights, depth as u32, parent.closed, c);
++                        r += charged;
++                        (c, p, pend)
++                    } else {
++                        (parent.closed, parent.closed_pending, 0.0)
+                     };
+                     let score = r
++                        + closed_pend
+                         + evaluate(weights, rules, &state.board, state.back_to_back, &ctx)
+                         + battle_value(weights, &battle, outgoing, chunk, our_top, consumed - risen);
+                     nodes += 1;
+@@ -466,7 +554,10 @@ pub fn search(
+                         outgoing,
+                         burst,
+                         chunk,
++                        closed,
++                        closed_pending,
+                         on_template,
++                        garbage_rows,
+                     };
+                     let key = (
+                         state.board,
+@@ -480,6 +571,8 @@ pub fn search(
+                         // まとめて届く攻撃は早撃ちの評価でだけ使う(ほかの作戦では今までどおり同じ局面とみなして1つにまとめる)
+                         if root.strategy == crate::strategy::Strategy::Rush { chunk } else { 0 },
+                         on_template,
++                        // 【D-261】おじゃまの行を分けて数える時は、おじゃまの行数が違う局面を別にする
++                        if weights.holes_gray_root != 0.0 { garbage_rows } else { 0 },
+                     );
+                     match seen.get(&key) {
+                         Some(&i) if children[i].score >= score => {}
+@@ -536,6 +629,7 @@ pub fn search(
+                             continue;
+                         }
+                         let mut state = node.state;
++                        let garbage_rows = crate::eval::garbage_rows_after(&state.board, &mv.placement.location, node.garbage_rows);
+                         let result = state.apply(&mv.placement, rules);
+                         let (consumed, risen) = garbage_after(
+                             &root.incoming,
+@@ -555,19 +649,33 @@ pub fn search(
+                         let our_top = state.board.max_height() + risen + pending;
+                         let ctx = EvalContext {
+                             t_available: 1,
++                            t_known: 0,
+                             garbage,
+                             consecutive_clears: state.consecutive_clears,
+                         opponent_rows: battle.opponent_rows,
+                             opening: root.opening.is_active() && !root.opening_well,
+                             strategy: root.strategy,
+                             no_c4w: root.no_c4w,
++                            root_holes,
++                            root_coveredness,
++                            garbage_rows,
++                            root_gray_holes,
++                            root_gray_coveredness,
+                         };
+                         let low = if matches!(root.opening, Opening::Template(_)) {
+                             0.0
+                         } else {
+                             low_clear_value(weights, &result, node.state.board.max_height() + node.risen, incoming_total - node.consumed)
+                         };
++                        let grace_extra = if weights.closed_grace > 0 && weights.closed_made != 0.0 && !root.opening.is_active() {
++                            let c = crate::eval::closed_holes(&state.board);
++                            let (_, charged, pend) = node.closed_pending.step(weights, last as u32, node.closed, c);
++                            charged + pend
++                        } else {
++                            0.0
++                        };
+                         let s = node.reward
++                            + grace_extra
+                             + low
+                             + if root.strategy == crate::strategy::Strategy::Counter {
+                                 counter_fire_value(weights, &result, incoming_total - node.consumed)
+@@ -575,6 +683,9 @@ pub fn search(
+                                 0.0
+                             }
+                             + reward(weights, rules, mv, &result)
++                            + if root.opening.is_active() { 0.0 } else { crate::eval::nonslot_made_value(weights, &node.state.board, &state.board) }
++                            + crate::eval::idle_single_value(weights, node.state.board.max_height(), &result)
++                            + band(state.board.max_height())
+                             + if root.no_c4w { 0.0 } else { ren_cut_value(weights, node.state.consecutive_clears, result.lines, &state.board) }
+                             + rival_fire_value(weights, root.strategy, node.state.consecutive_clears, result.lines, &node.state.board, battle.opponent_rows)
+                             + if root.opening.is_active() {
+@@ -601,6 +712,53 @@ pub fn search(
+         layers[last] = leaves;
+     }
+ 
++    // 【Tet AI Lab・D-325】REN の途中で読みが終わった局面は、見えているミノの先で REN がどれだけ続くかで点を直す。
++    // 直した後の点の上限が高い局面から調べ、一番良い局面が決まったら止める(残りは直しても1位にならない)
++    if (weights.ren_ahead != 0.0 || weights.ren_trap != 0.0) && !root.opening.is_active() {
++        const PLIES: usize = 3;
++        let trap_on = weights.ren_trap != 0.0
++            && root.state.consecutive_clears < 2
++            && (weights.ren_trap_max_danger == 0 || danger < weights.ren_trap_max_danger);
++        let ahead_for = |n: &Node| weights.ren_ahead != 0.0 && n.state.consecutive_clears >= weights.ren_ahead_min.max(1);
++        let trap_for = |n: &Node| trap_on && n.state.consecutive_clears >= 6 && crate::outlook::dig_blocked(&n.state.board);
++        let most = |clears: u32| (0..PLIES as u32).map(|k| rules.combo_attack(clears + k)).sum::<u32>() as f32;
++        let leaves = &mut layers[last];
++        let mut order: Vec<(f32, usize, bool)> = leaves
++            .iter()
++            .enumerate()
++            .map(|(i, n)| {
++                let ahead = ahead_for(n);
++                let up = if ahead { (weights.ren_ahead * weights.combo_attack * most(n.state.consecutive_clears)).max(0.0) } else { 0.0 };
++                (n.score + up, i, ahead || trap_for(n))
++            })
++            .collect();
++        order.sort_by(|a, b| b.0.total_cmp(&a.0));
++        let mut outlook = crate::outlook::Outlook::new(rules);
++        let mut best = f32::NEG_INFINITY;
++        for (upper, i, look) in order {
++            if upper <= best {
++                break;
++            }
++            if look {
++                if cancelled() {
++                    return None;
++                }
++                let node = &mut leaves[i];
++                let clears = node.state.consecutive_clears;
++                let known = &root.queue[node.next.min(root.queue.len())..];
++                let more = outlook.expected(&node.state.board, node.hold, known, &root.bag, clears, PLIES);
++                if ahead_for(node) {
++                    node.score += weights.ren_ahead * weights.combo_attack * more;
++                }
++                if trap_for(node) && more < weights.ren_trap_need {
++                    let fired: u32 = (0..clears).map(|k| rules.combo_attack(k)).sum();
++                    node.score -= weights.ren_trap * weights.combo_attack * fired as f32;
++                }
++            }
++            best = best.max(leaves[i].score);
++        }
++    }
++
+     // 1手目ごとの最善の点数
+     let mut best_of_first = vec![f32::NEG_INFINITY; layers[1].len()];
+     for node in &layers[last] {
+@@ -1005,3 +1163,30 @@ fn first_stage_continues(
+     after.place(&mv.placement.location);
+     t.continues_hard_drop(&after, root.queue.get(next..).unwrap_or(&[]), hold, &root.bag, rules)
+ }
++
++#[cfg(test)]
++mod ren_ahead_tests {
++    use super::*;
++
++    /// 【Tet AI Lab・D-325】REN の先読みは、重みが0なら手も点も変えない。使えば、先の続く読み筋の点が上がる
++    #[test]
++    fn renの先読みは重みが0なら効かない() {
++        let rules = Rules::ppt2();
++        let rows = ["##........", "###....###", "#########.", "#########.", "####.#####", "####.#####", "####.#####"];
++        let root = Root {
++            state: PlayerState { board: Board::from_rows(&rows), back_to_back: false, consecutive_clears: 3 },
++            hold: Some(Piece::L),
++            queue: vec![Piece::I, Piece::J, Piece::T, Piece::S, Piece::Z, Piece::O],
++            no_c4w: true,
++            ..Default::default()
++        };
++        let options = SearchOptions { width: 64, max_depth: 6, speculate: false };
++        let run = |w: &Weights| search(&root, &options, w, &rules, &|| false).unwrap();
++        let base = run(&Weights::default());
++        let off = run(&Weights { ren_ahead_min: 5, ren_trap_need: 6.5, ren_trap_max_danger: 12, ..Weights::default() });
++        assert_eq!(base.plan, off.plan);
++        assert_eq!(base.candidates[0].score, off.candidates[0].score);
++        let on = run(&Weights { ren_ahead: 1.0, ren_ahead_min: 1, ..Weights::default() });
++        assert!(on.candidates[0].score >= base.candidates[0].score);
++    }
++}
